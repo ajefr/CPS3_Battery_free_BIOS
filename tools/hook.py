@@ -34,14 +34,19 @@ NPARAM = 10
 ENTRY = 12 + 48 + 4 * NPARAM
 IDLEN = 12
 NCOPY = 12 + NPARAM            # words copied to HDR (header + parameters)
-MENUVAR = CUR + 4 * NPARAM     # menus: page (1 region, 2 CD), choice, No CD, forced rewrite
+MENUVAR = CUR + 4 * NPARAM     # menus: page (1 region, 2 CD, 3 game), choice, No CD, forced rewrite
+MULTIVAR = MENUVAR + 16        # multi-game CD inserted (address of its description, 0 = none)
+TBL = 0x02039000               # table of the CD file names in RAM (instead of 0x16604)
+MCD = 32                       # multi-game CD description: ID(12), probe, count, entries, menu values
+MENT = 16                      # multi-game CD entry: game, prefix[4], suffix[4], 92/93 suffix[4]
+WIDTH = 30                     # width cleared under the menu titles
 MCOL, MROW = 8, 16             # menu position (column, text row)
 REGIONS = ['Japan', 'Asia', 'Europe', 'USA', 'Hispanic', 'Brazil', 'Oceania']
 
 def menu_tables(base):
     """Menu text tables (format of the BIOS print routine 0xF524: dx, dy, colour,
     0, string; '\\n' goes on to the next entry). Returns (bytes, title address,
-    values address)."""
+    values address, game title address)."""
     import struct
     strs = bytearray(); ents = []
     def s_(t):
@@ -49,17 +54,31 @@ def menu_tables(base):
         while len(strs) % 4: strs.append(0)
         return a
     title = [(0, 0, 2, s_('Select the region  (Up/Down, Shot 1):\n')),
-             (6, 2, 1, s_('                 '))]
+             (6, 2, 1, s_(' ' * WIDTH))]
     title2 = [(0, 0, 2, s_('Select the version (Up/Down, Shot 1):'))]
+    title3 = [(0, 0, 2, s_('Select the game    (Up/Down, Shot 1):\n')),
+              (6, 2, 1, s_(' ' * WIDTH))]
     vals = [(6, 2, 1, s_('< %-8s >    ' % r)) for r in REGIONS]
     vals2 = [(6, 2, 1, s_('< %-8s >    ' % r)) for r in ('CD', 'No CD')]
     out = bytearray()
-    for dx, dy, col, a in title + title2 + vals + vals2:
+    for dx, dy, col, a in title + title2 + title3 + vals + vals2:
         out += struct.pack('>HHHHI', dx, dy, col, 0, a)
     assert len(out) <= 0x200
     out = out.ljust(0x200, b'\0') + strs
-    # title (region), title (version); values (region), values (version)
-    return bytes(out), base, base + 12 * (len(title) + len(title2))
+    # title (region), title (version), title (game); values (region), values (version)
+    return bytes(out), base, base + 12 * (len(title) + len(title2) + len(title3)), base + 36
+
+def game_menu(base, names):
+    """Values of the game menu of a multi-game CD (same format as menu_tables)."""
+    import struct
+    strs = bytearray(); ents = bytearray()
+    for nm in names:
+        a = base + 12 * len(names) + len(strs)
+        t = '< %-22s >' % nm[:22]
+        strs.extend(t.encode() + b'\0')
+        while len(strs) % 4: strs.append(0)
+        ents += struct.pack('>HHHHI', 6, 2, 1, 0, a)
+    return bytes(ents + strs)
 
 ASM = """
 hook:
@@ -282,6 +301,9 @@ rot:
 init:
     ; Start-up (after the original boot code, no stack yet): choose the game
     ; in the SIMMs (default: entry 0), then return through 0x498.
+    mov.l Lmulti,r1
+    mov #0,r0
+    mov.l r0,@r1
     mov.l Lsimmid,r5
     bsr find
     nop
@@ -409,6 +431,11 @@ sel_cd:
     mov.l r4,@-r15
     mov.l r5,@-r15
     mov.l r6,@-r15
+    ; multi-game CD: game chosen later (menu), CD ID used as header ID
+    bsr multicd
+    nop
+    tst r0,r0
+    bf nosel_m
     mov.l Lcdptr,r5
     mov.l @r5,r5
     add #7,r5
@@ -441,6 +468,15 @@ tomemcpy:
     mov.l Lmemcpy,r0
     jmp @r0
     nop
+nosel_m:
+    mov.l @r15+,r6
+    mov.l @r15+,r5
+    mov.l @r15+,r4
+    lds.l @r15+,pr
+    mov.l Lcdptr,r5
+    mov.l @r5,r5
+    bra tomemcpy
+    add #7,r5
 ; State 10, copy of the SIMM ID (0x067FFFE0), compared next with the CD ID:
 ; if the rewrite is forced, the copied ID is spoiled -> the BIOS offers
 ; "Rewrite the game".
@@ -448,7 +484,7 @@ simmid:
     mov.l Lforce,r0
     mov.l @r0,r0
     tst r0,r0
-    bt tomemcpy
+    bt simok
     sts.l pr,@-r15
     mov.l r4,@-r15
     mov.l Lmemcpy,r0
@@ -460,6 +496,17 @@ simmid:
     lds.l @r15+,pr
     rts
     nop
+; multi-game CD without forced rewrite (game in the SIMMs comes from this CD): CD ID
+; instead of the SIMM ID -> the BIOS boots the game without offering a rewrite
+simok:
+    mov.l Lmulti,r0
+    mov.l @r0,r0
+    tst r0,r0
+    bt tomemcpy
+    mov.l Lcdptr,r5
+    mov.l @r5,r5
+    bra tomemcpy
+    add #7,r5
 ; Rewrite forced if P1 Start is held, or if the header copy in the SIMMs was
 ; not written by this BIOS (SIMMs from a battery cart, or flashed by the other
 ; version: dead cart / standard SH-2).
@@ -500,6 +547,9 @@ pre2:
     mov.l r5,@-r15
     mov.l r6,@-r15
     mov.l r7,@-r15
+    mov #0,r4
+    bsr settbl
+    nop
     mov.l Lsimmid,r5
     bsr find
     nop
@@ -561,6 +611,8 @@ Lfeff:
     .long 0xfeffffff
 Lnocd:
     .long NOCDVAR
+Lmulti:
+    .long MULTIVAR
 ; ---------------------------------------------------------------------------
 ; BIOS state 11 (table 0x18A44, after the "Rewrite the game / Cancel" menu):
 ; if "Rewrite" (index 0x0201B140 = 0), region menu then CD / No CD menu before
@@ -607,6 +659,25 @@ curchr:
     jsr @r0
     nop
 curok:
+    mov.l Lmulti2,r0
+    mov.l @r0,r0
+    tst r0,r0
+    bt regstart
+    ; multi-game CD: page 3 (game)
+    mov #3,r0
+    mov.l r0,@r8
+    mov #0,r0
+    mov.l r0,@(4,r8)
+    mov.l Lgtitle,r7
+    mov.l Lffff2,r6
+    mov #MCOL,r4
+    mov #MROW,r5
+    mov.l Lprint,r0
+    jsr @r0
+    nop
+    bra mdraw
+    nop
+regstart:
     mov.l Lhdr2,r1
     add #11,r1
     mov.b @r1,r1
@@ -641,6 +712,12 @@ mrun:
     cmp/eq r1,r0
     bt mrn
     mov #2,r10
+    mov #3,r1
+    cmp/eq r1,r0
+    bf mrn
+    mov.l Lmulti2,r1
+    mov.l @r1,r1
+    mov.l @(16,r1),r10
 mrn:
     mov.l Lin,r1
     mov.w @r1,r9
@@ -672,11 +749,17 @@ dn1:
 notdn:
     mov #16,r1
     tst r1,r9
-    bt mend
+    bf valid
+    bra mend
+    nop
+valid:
     mov.l @r8,r0
     mov #1,r1
     cmp/eq r1,r0
     bt valreg
+    mov #3,r1
+    cmp/eq r1,r0
+    bt valgame
     ; version confirmed: No CD (1); for games whose No CD version is a region
     ; (CUR+36: Asia without CD), that region replaces the chosen one
     mov.l Lnocd2,r1
@@ -743,6 +826,30 @@ sfail:
     mov.l r0,@r1
     bra mend
     nop
+valgame:
+    ; multi-game CD: game chosen -> header and parameters, file names of the
+    ; game's folder, file table (state 3) rebuilt; then region
+    mov.l Lmulti2,r1
+    mov.l @r1,r1
+    mov.l @(20,r1),r4
+    shll2 r2
+    shll2 r2
+    add r2,r4
+    mov.l r4,@-r15
+    mov.l @r4,r4
+    bsr select
+    nop
+    mov.l @r15+,r4
+    bsr settbl
+    nop
+    mov.l Ltable2,r0
+    jsr @r0
+    nop
+    mov.l Lstate,r1
+    mov #11,r0
+    mov.l r0,@r1
+    bra regstart
+    nop
 valreg:
     ; region confirmed: region code (Asia: game-specific code, CUR+32)
     mov r2,r0
@@ -777,10 +884,19 @@ mdraw:
     add r0,r0
     add r1,r0
     mov.l Lvals,r7
+    mov.l @r8,r1
+    mov #3,r2
+    cmp/eq r2,r1
+    bf mdv
+    mov.l Lmulti2,r7
+    mov.l @r7,r7
+    mov.l @(24,r7),r7
+    bra mdr
     add r0,r7
-    mov.l @r8,r0
-    mov #1,r1
-    cmp/eq r1,r0
+mdv:
+    add r0,r7
+    mov #1,r2
+    cmp/eq r2,r1
     bt mdr
     add #84,r7
 mdr:
@@ -805,7 +921,7 @@ L3b0a:
 Lmenu:
     .long MENUVAR
 Lmode:
-    .long 0x0201b12c
+    .long 0x0001fecb      ; screen language: region of the BIOS header (never Japan)
 Lcpos:
     .long 0x0201b144
 Lcurspr:
@@ -838,13 +954,280 @@ Ldraw:
     .long 0x00002140
 Lerrv:
     .long 0x0201b13c
+Lmulti2:
+    .long MULTIVAR
+Lgtitle:
+    .long GTITLE
+Ltable2:
+    .long 0x00002b0e
+; ---------------------------------------------------------------------------
+; Multi-game CD (state 10, sel_cd): CD ID compared with the MCDS table; if a
+; probe is given (file that must exist, e.g. NG\10NG for Darksoft's UniCD,
+; whose ID is the one of 3rd Strike CAP-33S-1), the file is looked up with the
+; BIOS routine (0x1AA8, 0 = found). Found: MULTIVAR, forced rewrite, current
+; game = the one in the SIMMs; r0 = 1.
+multicd:
+    sts.l pr,@-r15
+    mov.l r8,@-r15
+    mov.l r9,@-r15
+    mov.l r10,@-r15
+    add #-32,r15
+    mov #0,r4
+    bsr settbl
+    nop
+    mov.l Mmulti,r1
+    mov #0,r0
+    mov.l r0,@r1
+    mov.l Mmcds,r8
+    mov.l Mnmcd,r9
+    tst r9,r9
+    bt mcnone
+mcloop:
+    mov.l Mcdptr,r2
+    mov.l @r2,r2
+    add #7,r2
+    mov r8,r1
+    mov #12,r3
+mcchar:
+    mov.b @r1+,r0
+    tst r0,r0
+    bt mcidok
+    mov.b @r2+,r7
+    cmp/eq r0,r7
+    bf mcnext
+    dt r3
+    bf mcchar
+mcidok:
+    mov.l @(12,r8),r4
+    tst r4,r4
+    bt mcfound
+    mov r15,r5
+    mov.l M1aa8,r0
+    jsr @r0
+    nop
+    tst r0,r0
+    bt mcfound
+mcnext:
+    add #32,r8
+    dt r9
+    bf mcloop
+mcnone:
+    bra mcend
+    mov #0,r0
+mcfound:
+    mov.l Mmulti,r1
+    mov.l r8,@r1
+    mov.l Mforce,r1
+    mov #1,r0
+    mov.l r0,@r1
+    mov.l Msimmid,r5
+    bsr find
+    nop
+    tst r4,r4
+    bt mcone
+    bsr select
+    nop
+    ; game in the SIMMs is on this CD: direct boot as with an original CD
+    ; (unless P1 Start is held, or SIMMs from another BIOS version)
+    mov.l @(16,r8),r9
+    mov.l @(20,r8),r10
+mcin:
+    mov.l @r10,r0
+    cmp/eq r0,r4
+    bt mcdir
+    add #16,r10
+    dt r9
+    bf mcin
+    bra mcone
+    nop
+mcdir:
+    bsr chkforce
+    nop
+    mov.l Mforce,r0
+    mov.l @r0,r0
+    tst r0,r0
+    bf mcone
+    mov r10,r4
+    bsr settbl
+    nop
+    mov.l Mtable,r0
+    jsr @r0
+    nop
+mcone:
+    mov #1,r0
+mcend:
+    add #32,r15
+    mov.l @r15+,r10
+    mov.l @r15+,r9
+    mov.l @r15+,r8
+    lds.l @r15+,pr
+    rts
+    nop
+; File name table in RAM (TBL): BIOS template 0x16604 (16 entries of 24
+; bytes, names "10", "11"...), names preceded by the prefix and followed by the
+; suffix of multi-game CD entry r4 (r4 = 0: original names); then the 92/93
+; images (TBL+0x180, TBL+0x190).
+settbl:
+    sts.l pr,@-r15
+    mov.l Mtpl,r1
+    mov.l Mtbl,r2
+    mov #16,r3
+stl:
+    mov.l @r1,r0
+    mov.l r0,@r2
+    mov.l @(4,r1),r0
+    mov.l r0,@(4,r2)
+    mov.l @(8,r1),r0
+    mov.l r0,@(8,r2)
+    mov.l @(12,r1),r0
+    mov.l r0,@(12,r2)
+    mov.l @(16,r1),r0
+    mov.l r0,@(16,r2)
+    mov.l @(20,r1),r0
+    mov.l r0,@(20,r2)
+    tst r4,r4
+    bt stnx
+    mov r2,r5
+    mov r4,r6
+    bsr cpstr
+    add #4,r6
+    mov.b @r1,r0
+    mov.b r0,@r5
+    add #1,r5
+    mov r1,r0
+    add #1,r0
+    mov.b @r0,r0
+    mov.b r0,@r5
+    add #1,r5
+    mov r4,r6
+    bsr cpstr
+    add #8,r6
+    mov #0,r0
+    mov.b r0,@r5
+stnx:
+    add #24,r1
+    add #24,r2
+    dt r3
+    bf stl
+    mov #50,r3
+stb:
+    mov r2,r5
+    tst r4,r4
+    bt stb1
+    mov r4,r6
+    bsr cpstr
+    add #4,r6
+stb1:
+    mov #57,r0
+    mov.b r0,@r5
+    add #1,r5
+    mov.b r3,@r5
+    add #1,r5
+    tst r4,r4
+    bt stb2
+    mov r4,r6
+    bsr cpstr
+    add #12,r6
+stb2:
+    mov #0,r0
+    mov.b r0,@r5
+    add #16,r2
+    add #1,r3
+    mov #52,r0
+    cmp/eq r0,r3
+    bf stb
+    lds.l @r15+,pr
+    rts
+    nop
+cpstr:
+    mov.b @r6+,r0
+    tst r0,r0
+    bt cpse
+    mov.b r0,@r5
+    bra cpstr
+    add #1,r5
+cpse:
+    rts
+    nop
+; After the rewrite (0x3AB2): the SIMM ID is compared with the CD ID; with a
+; multi-game CD, the CD ID is compared with itself (the SIMMs carry the game's
+; ID).
+postid:
+    mov.l Mmulti,r0
+    mov.l @r0,r0
+    tst r0,r0
+    bt pid
+    mov.l Mcdptr,r5
+    mov.l @r5,r5
+    add #7,r5
+pid:
+    mov.l Mmemcpy,r0
+    jmp @r0
+    nop
+; State 14 (game start, table 0x18A50): UniCD games (flag 4): region and
+; No CD written to RAM 0x0207F000 / 0x0207F004, where the games modified by
+; Darksoft read them (instead of 0x1FECB / 0x1FECC in the BIOS).
+st14:
+    mov.l Mcur,r0
+    mov.l @(20,r0),r0
+    mov #4,r1
+    tst r1,r0
+    bt s14go
+    mov.l Mhdr,r1
+    add #11,r1
+    mov.b @r1,r0
+    mov.l Mregram,r2
+    mov.b r0,@r2
+    mov.l Mnocd,r1
+    mov.l @r1,r0
+    add #4,r2
+    mov.b r0,@r2
+s14go:
+    mov.l Mst14,r0
+    jmp @r0
+    nop
+.align
+Mmulti:
+    .long MULTIVAR
+Mforce:
+    .long FORCEVAR
+Mmcds:
+    .long MCDS
+Mnmcd:
+    .long NMCD
+Mcdptr:
+    .long 0x0201ef40
+M1aa8:
+    .long 0x00001aa8
+Msimmid:
+    .long 0x067fffe0
+Mtpl:
+    .long 0x00016604
+Mtbl:
+    .long TBLADDR
+Mmemcpy:
+    .long 0x00007750
+Mcur:
+    .long CUR
+Mhdr:
+    .long HDR
+Mregram:
+    .long 0x0207f000
+Mnocd:
+    .long NOCDVAR
+Mst14:
+    .long 0x00003ddc
+Mtable:
+    .long 0x00002b0e
 """
 
 MARK_DEAD = 0x43505333   # 'CPS3'
 MARK_SH2 = 0x53483220    # 'SH2 '
 
-def source(games_addr, ngames, title=0, vals=0, sh2=False):
-    return (ASM.replace('MARK', hex(MARK_SH2 if sh2 else MARK_DEAD)).replace('FORCEVAR', hex(MENUVAR + 12)).replace('ENTRY', str(ENTRY)).replace('NCOPY', str(NCOPY)).replace('NOCDVAR', hex(MENUVAR + 8)).replace('MENUVAR', hex(MENUVAR))
+def source(games_addr, ngames, title=0, vals=0, sh2=False, gtitle=0, mcds=0, nmcd=0):
+    return (ASM.replace('MARK', hex(MARK_SH2 if sh2 else MARK_DEAD)).replace('FORCEVAR', hex(MENUVAR + 12))
+            .replace('MULTIVAR', hex(MULTIVAR)).replace('TBLADDR', hex(TBL)).replace('GTITLE', hex(gtitle))
+            .replace('NMCD', str(nmcd)).replace('MCDS', hex(mcds)).replace('ENTRY', str(ENTRY)).replace('NCOPY', str(NCOPY)).replace('NOCDVAR', hex(MENUVAR + 8)).replace('MENUVAR', hex(MENUVAR))
             .replace('MCOL', str(MCOL)).replace('MROW', str(MROW))
             .replace('TITLE', hex(title)).replace('VALS', hex(vals))
             .replace('CUR', hex(CUR)).replace('HDR', hex(HDR))

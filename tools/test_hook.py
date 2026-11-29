@@ -102,9 +102,9 @@ if __name__ == '__main__':
     files = sys.argv[1:] or [os.path.join(here, '..', 'maps', m + '.npz') for m in ('sfiii3', 'jojo', 'redearth')]
     maps = [load_map(f) for f in files]
     while len(maps) < 3: maps.append(maps[-1])
-    GAMES = 0x20b00
-    MENU = 0x20780
-    menu, title, vals = hu.menu_tables(MENU)
+    GAMES = 0x20c80
+    MENU = 0x20900
+    menu, title, vals, gtitle = hu.menu_tables(MENU)
     code, lab = sh2asm.assemble(hu.source(GAMES, len(IDS) + 1, title, vals), hu.HOOK_ADDR)
     assert hu.HOOK_ADDR + len(code) <= MENU and MENU + len(menu) <= GAMES
     mem = Mem(); mem.load(hu.HOOK_ADDR, code); mem.load(MENU, menu)

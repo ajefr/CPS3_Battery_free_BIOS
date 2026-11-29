@@ -35,6 +35,17 @@ games.txt: one line per CD (the first one is the default game):
                 loads SR/GBR of a task from game code (a data read, which gives
                 other bytes on a dead cart): SR is masked (and #0x11) so that
                 interrupts stay enabled as on the original.
+    dir=XX      this game is also in folder XX (2 characters, '-' = root) of
+                your multi-game CD (tools/cdimage_multi.py).
+  Special lines:
+    multi ID    volume ID of your multi-game CD (default of cdimage_multi.py:
+                CAP-MULTI); the BIOS then shows a game menu for it.
+    unicd custom.cue standard.cue
+                Darksoft's UniCD-CPS3 (both variants: "for custom SH2" is used
+                for the dead-cart BIOS, "for standard SH2" with --sh2). Its
+                games are added to the table (IDs DKS-xxx), with the patches of
+                the original games that still apply; the games read their
+                region in RAM, which the BIOS writes at start-up.
 """
 import sys, os, struct, zlib
 import numpy as np
@@ -64,6 +75,9 @@ def parse_patch(txt, opts=None):
         a, v = kv.split('=')
         if a in ('header', 'asia', 'nocd'):
             if opts is not None: opts[a] = int(v, 16)
+            continue
+        if a == 'dir':
+            if opts is not None: opts[a] = v
             continue
         if v.endswith(':c'):
             v = v[:-2]; pcode.append(int(a, 16))
@@ -123,6 +137,33 @@ def make_header(vol, files, read, base_hdr):
                 h[e + 2] = base_hdr[e + 2]        # 3rd byte known (original BIOS of the same game)
     return bytes(h)
 
+# Names shown in the game menu of multi-game CDs (by original CD ID)
+NAMES = {'CAP-33S-2': '3rd Strike (99/06/08)', 'CAP-33S-1': '3rd Strike (99/05/12)',
+        'CAP-SF3-3': 'New Generation', 'CAP-3GA-1': '2nd Impact', 'CAP-JJK-140': "JoJo's Venture",
+        'CAP-JJM-110': "JoJo's Bizarre Adv.", 'CAP-WZD-5': 'Red Earth / Warzard'}
+# Darksoft's UniCD (UniCD-CPS3_for_custom_SH2 / for_standard_SH2): volume ID
+# CAP-33S-1 (same as 3rd Strike 99/05/12), one folder per game (2nd Impact at the
+# root), files named 10NG, 103S1..., images 92N, 92S...; data already in the
+# cart's format (custom = dead key, standard = clear), ID CAP-33S-1 at the end of
+# SIMM 1 for every game; the games read the region in RAM 0x0207F000
+# (No CD: 0x0207F004).
+# (folder, suffix, 92/93 suffix, ID of the original CD of the same game)
+UNICD = [('S2', '3S2', 'S', 'CAP-33S-2'), ('S1', '3S1', 'S', 'CAP-33S-1'), ('NG', 'NG', 'N', 'CAP-SF3-3'),
+         ('', '', '', 'CAP-3GA-1'), ('JO', 'JO', 'J', 'CAP-JJK-140'), ('JB', 'JB', 'O', 'CAP-JJM-110'),
+         ('WZ', 'WZ', 'W', 'CAP-WZD-5')]
+UNICD_ID, UNICD_PROBE = 'CAP-33S-1', 'NG\\10NG'
+
+def final_word(plain, code, a):
+    """Word written to SIMM 1 by the BIOS for an original CD (before patches):
+    program read as data, m0 mask applied or removed on the code half-words."""
+    i = (a - 0x06000000) // 4
+    v = int(plain[i])
+    if True:
+        hi = t.mask_scalar(a, 0, 0) & 0xffff0000 if code[2 * i] else 0
+        lo = t.mask_scalar(a, 0, 0) & 0xffff if code[2 * i + 1] else 0
+        v ^= hi | lo
+    return v
+
 def main():
     sh2 = '--sh2' in sys.argv
     src, cfg, dst = [a for a in sys.argv[1:] if a != '--sh2'][:3]
@@ -139,10 +180,14 @@ def main():
     base_hdr = bytes(p[0x1fec0:0x1fef0])
     assert base_hdr[:8] == b'CAP-33S-', 'expected base BIOS: sfiii3_euro.29f400.u2'
 
-    games = []
+    games = []; multi_id = None; unicd = None; dirs = []; orig = {}
     for line in open(cfg):
         line = line.split('#')[0].split()
         if not line: continue
+        if line[0] == 'multi':
+            multi_id = line[1]; continue
+        if line[0] == 'unicd':          # unicd image_custom.cue image_standard.cue
+            unicd = line[2] if sh2 else line[1]; continue
         cue, k1, k2, mapf = line[0], int(line[1], 16), int(line[2], 16), line[3]
         opts = {}
         patch, pcode = parse_patch(line[4] if len(line) > 4 else '', opts)
@@ -178,23 +223,86 @@ def main():
         else:
             b = None if (mapf == '-' or (k1 == 0 and k2 == 0)) else bounds_from_code(mark_code(load_map(mapf), pcode))
         games.append((vol, hdr, k1, k2, b, patch, copy, asia, ncd))
+        if 'dir' in opts:
+            dirs.append((len(games) - 1, '' if opts['dir'] == '-' else opts['dir'] + '\\'))
+        # for the UniCD: original program, words written to SIMM 1, patches
+        w = prog_plain(files, read, k1, k2)
+        code = np.zeros(len(w) * 2, bool)
+        if mapf != '-' and (sh2 == (k1 == 0 and k2 == 0)):     # halfwords where the m0 mask changes
+            m = load_map(mapf); code[:min(len(m), len(code))] = m[:len(code)]
+            code = mark_code(code, pcode)
+        orig[vol] = (len(games) - 1, w, code, pcode)
         print('%-12s key %08x/%08x  %s  header %s' % (vol, k1, k2,
               'SIMMs as is' if b is None else '%d boundaries' % len(b) if len(b) else 'decryption only',
               hdr[0x14:0x2c].hex(' ', 4)))
         for a, v in patch:
             print('   patch %08x: %08x' % (a, v))
+    uni = []
+    if unicd:
+        uvol, ufiles, uread = iso_files(bin_of(unicd), unicd)
+        assert uvol == UNICD_ID and UNICD_PROBE.replace('\\', '/') in ufiles, ('UniCD expected', uvol)
+        print('UniCD %s (%s)' % (unicd, 'standard SH-2' if sh2 else 'custom SH-2, dead key'))
+        for d, suf, bsuf, oid in UNICD:
+            gi, w, code, pcode = orig[oid]
+            vol, hdr, k1, k2, b, patch, copy, asia, ncd = games[gi]
+            nid = 'DKS-' + oid[4:]
+            lba, sz = ufiles[(d + '/' if d else '') + '10' + suf]
+            u = np.frombuffer(uread(lba, sz), '>u4').astype(np.uint32)
+            # patches of the original game kept only where Darksoft left the word untouched
+            # (region reads already redirected to RAM, rebuilt JoJo...)
+            # code patches (':c', JoJo) never: Darksoft handled these games its own way
+            keep = [(a, v) for a, v in patch if not (copy <= a < copy + 0x44) and a not in pcode
+                    and int(u[(a - 0x06000000) // 4]) == final_word(w, code, a)]
+            # own ID at the end of SIMM 1 (otherwise CAP-33S-1 for all): choice at start-up
+            idb = nid.encode().ljust(11, b' ') + bytes([int(u[0x7fffe8 // 4]) & 0xff])
+            keep += [(0x067fffe0 + 4 * k, struct.unpack('>I', idb[4 * k:4 * k + 4])[0]) for k in range(3)]
+            zone = [int(x) for x in u[(copy - 0x06000000) // 4:(copy - 0x06000000) // 4 + 17]]
+            assert all(x == zone[0] for x in zone) and zone[0] in (0, 0xffffffff), ('UniCD header area', d)
+            nh = nid.encode()[:11].ljust(11, b' ') + hdr[11:]
+            games.append((nid, nh, 0, 0, None, sorted(keep), copy, asia, ncd))
+            uni.append((len(games) - 1, d + '\\' if d else '', suf, bsuf))
+            print('%-12s <- %-3s %d of %d patches kept' % (nid, d or '/', len(keep) - 3, len(patch)))
+            for a_, v_ in keep[:-3]:
+                print('   patch %08x: %08x' % (a_, v_))
     ids = [g[0] for g in games]
     for i, a in enumerate(ids):                      # no ID may hide another one
         for b_ in ids[i + 1:]:
             assert not b_.startswith(a), (a, b_)
 
-    code, lab = sh2asm.assemble(hu.source(0, len(games), sh2=sh2), hu.HOOK_ADDR)
+    mcd_list = []                       # (ID, probe, [(game, prefix, suffix, 92/93 suffix, name)])
+    if multi_id and dirs:
+        mcd_list.append((multi_id, '', [(gi, p, '', '', NAMES.get(games[gi][0], games[gi][0])) for gi, p in dirs]))
+    if uni:
+        mcd_list.append((UNICD_ID, UNICD_PROBE.replace('\\\\', '\\'),
+                         [(gi, p, s_, b_, NAMES.get(UNICD[k][3])) for k, (gi, p, s_, b_) in enumerate(uni)]))
+    nmcd = len(mcd_list)
+    code, lab = sh2asm.assemble(hu.source(0, len(games), sh2=sh2, nmcd=nmcd), hu.HOOK_ADDR)
     MENU = (hu.HOOK_ADDR + len(code) + 15) & ~15
-    menu, title, vals = hu.menu_tables(MENU)
+    menu, title, vals, gtitle = hu.menu_tables(MENU)
     GAMES = (MENU + len(menu) + 15) & ~15
-    code, lab = sh2asm.assemble(hu.source(GAMES, len(games), title, vals, sh2=sh2), hu.HOOK_ADDR)
+    MCDS = GAMES + hu.ENTRY * len(games)
+    # multi-game CD descriptions, entries, menus, probes
+    mdata = bytearray(); mtab = bytearray()
+    MD = MCDS + hu.MCD * nmcd
+    def place(bts):
+        a = MD + len(mdata); mdata.extend(bts)
+        while len(mdata) % 4: mdata.append(0)
+        return a
+    for mid, probe, ents in mcd_list:
+        pa = place(probe.encode() + b'\0') if probe else 0
+        ea = MD + len(mdata) + 0      # entries
+        eb = bytearray()
+        for gi, pf, s_, b_, nm in ents:
+            for x in (pf, s_, b_): assert len(x) <= 3, x
+            eb += struct.pack('>I', GAMES + hu.ENTRY * gi) + pf.encode().ljust(4, b'\0') + s_.encode().ljust(4, b'\0') + b_.encode().ljust(4, b'\0')
+        ea = place(bytes(eb))
+        va = MD + len(mdata)
+        va = place(hu.game_menu(va, [e[4] for e in ents]))
+        mtab += mid.encode().ljust(12, b'\0')[:12] + struct.pack('>IIIII', pa, len(ents), ea, va, 0)
+        print('multi-game CD %s: %s' % (mid, ', '.join('%s%s' % (e[1] or '/', e[2]) for e in ents)))
+    code, lab = sh2asm.assemble(hu.source(GAMES, len(games), title, vals, sh2=sh2, gtitle=gtitle, mcds=MCDS, nmcd=nmcd), hu.HOOK_ADDR)
     assert hu.HOOK_ADDR + len(code) <= MENU
-    PL = GAMES + hu.ENTRY * len(games)
+    PL = MD + len(mdata)
     plists = bytearray(); paddr = []
     for g in games:
         if g[5]:
@@ -209,7 +317,7 @@ def main():
     table = bytearray(); maps = bytearray()
     for (vol, hdr, k1, k2, b, patch, copy, asia, ncd), pa in zip(games, paddr):
         if b is None:
-            prm = (0, 0, 0, 0, 0, 1, pa)
+            prm = (0, 0, 0, 0, 0, 5 if vol.startswith('DKS-') else 1, pa)   # 4: region in RAM (UniCD)
         elif len(b) == 0:
             prm = (k1, k2, 0, 0, 0, 0, pa)
         else:
@@ -217,6 +325,8 @@ def main():
             maps += b.astype('>u4').tobytes()
         prm += (copy, asia, ncd)
         table += vol.encode().ljust(hu.IDLEN, b'\0')[:hu.IDLEN] + hdr + struct.pack('>%dI' % hu.NPARAM, *prm)
+    table += bytes(mtab) + bytes(mdata)
+    assert len(table) == PL - GAMES
     table += plists
     end = tab + len(maps)
     assert end <= 0x7ff00, 'maps too large: %x' % end
@@ -233,8 +343,25 @@ def main():
                         (0x2b90, 0x1fedc, H + 0x1c), (0x31a0, 0x1fed8, H + 0x18), (0x3508, 0x1fec0, H),
                         (0x2b74, 0x7750, lab['sel_simm']), (0x350c, 0x7750, lab['sel_cd']),
                         (0x490, 0x498, lab['init']), (0xb924, 0x80808080, lab['hook']),
-                        (0x18a20, 0x2a36, lab['pre2']), (0x18a44, 0x3b0a, lab['st11'])):
+                        (0x18a20, 0x2a36, lab['pre2']), (0x18a44, 0x3b0a, lab['st11']),
+                        # CD file names read from the table in RAM (folder of a multi-game CD)
+                        (0x2b94, 0x16694, hu.TBL + 0x90), (0x2e4c, 0x16604, hu.TBL), (0x3078, 0x16604, hu.TBL),
+                        (0x31a4, 0x16664, hu.TBL + 0x60), (0x3688, 0x167c4, hu.TBL + 0x180),
+                        (0x3690, 0x167c8, hu.TBL + 0x190),
+                        (0x3b64, 0x7750, lab['postid']), (0x18a50, 0x3ddc, lab['st14'])):
         lit(a, old, new)
+    # language of the BIOS screens (rewrite, errors): the one of the BIOS header in ROM
+    # (English), not the one of the game in the SIMMs (a game flashed in the Japan region
+    # gave Japanese screens, longer, that the region menu overlapped). The start-up
+    # warning screen (0x2934) still follows the game's region.
+    assert p[0x1fecb] & 15 != 1
+    for a in (0x2190, 0x3540, 0x3684, 0x3a34, 0x3cb8, 0x40b4):
+        lit(a, 0x0201b12c, 0x1fecb)
+    # state 5: file size >= expected size (UniCD files 50: 8 MB instead of 4)
+    assert p[0x3380:0x3382] == bytes.fromhex('3320')   # state 10 (same ID: direct boot), same
+    p[0x3380:0x3382] = bytes.fromhex('3322')
+    assert p[0x356c:0x356e] == bytes.fromhex('3430')
+    p[0x356c:0x356e] = bytes.fromhex('3432')            # cmp/eq r3,r4 -> cmp/hs r3,r4
     assert p[0xb7be:0xb7c4] == bytes.fromhex('68a2d2582289')
     p[0xb7be:0xb7c4] = bytes.fromhex('d259420b0009')    # mov.l @r10,r8 -> jsr hook
     assert p[0x39f8:0x39fa] == bytes.fromhex('3130')

@@ -16,6 +16,9 @@ The BIOS:
 * recognises the original CD among: SFIII 3rd Strike (CAP-33S-1 and CAP-33S-2),
   SFIII New Generation (CAP-SF3-3), SFIII 2nd Impact (CAP-3GA-1), JoJo's Venture
   (CAP-JJK-140), JoJo's Bizarre Adventure (CAP-JJM-110), Red Earth / Warzard (CAP-WZD-5);
+* also reads **multi-game CDs**: your own CD made from these original CDs
+  (`tools/cdimage_multi.py`), and Darksoft's **UniCD-CPS3** (all games on one CD), with
+  a game menu;
 * rewrites the SIMMs from that CD like the original BIOS, converting SIMM 1/2 on the
   fly to the format the cart needs;
 * asks for the **region** and the **CD / No CD** version when the rewrite starts;
@@ -50,6 +53,9 @@ Requirements: Python 3 with numpy. `chdman` (MAME tools) if your CDs are CHD fil
    ```
 4. Optional check of the SH-2 code on a small emulator: `python3 tools/test_hook.py`
 
+The `multi` and `unicd` lines of `games.txt` are for the multi-game CDs (see below):
+delete them if you have no such CD.
+
 ## On the hardware
 
 1. **Keep a dump of your original 29F400.**
@@ -79,6 +85,36 @@ Requirements: Python 3 with numpy. `chdman` (MAME tools) if your CDs are CHD fil
   flash: while Start is held, the BIOS uses the CD drive again (plug it back in).
 * **SIMMs from a battery cart, or flashed by the other version of this BIOS**: they
   are recognised and the rewrite is offered automatically. *Cancel* keeps them as is.
+
+## Multi-game CDs
+
+Two kinds of multi-game CD are read, on both versions of the BIOS:
+
+* **Your own multi-game CD**, made from your original CD images: each CD goes in a
+  folder (`dir=` in `games.txt`, 2nd Impact at the root) of one image with the volume
+  ID of the `multi` line:
+  ```
+  python3 tools/cdimage_multi.py games.txt cps3-multi.iso
+  ```
+  Burn `cps3-multi.iso` (mode 1, 2048-byte sectors) or, for MAME,
+  `chdman createcd -i cps3-multi.cue -o cps3-multi.chd`. The data stays as on the
+  original CDs (encrypted with each game's key): the BIOS converts it while flashing,
+  exactly as from the original CD. About 430 MB for the 7 CDs.
+* **Darksoft's UniCD-CPS3** (V4 "for standard SH2" / V5 "for custom SH2"): give both
+  images on the `unicd` line of `games.txt`. Use the *custom SH2* variant with the dead
+  cart BIOS and the *standard SH2* variant with the standard SH-2 BIOS. Its games are
+  already converted, so they are flashed as is; the patches of the original games are
+  kept only where Darksoft did not already change the word, and the BIOS writes the
+  chosen region and version to RAM (0x0207F000), where Darksoft's games read them.
+
+| | |
+|---|---|
+| ![](docs/img/09_game_menu.png) | With a multi-game CD the BIOS first shows **Select the game** (up/down, button 1), then the region and version menus as above. |
+
+Once a game is flashed from a multi-game CD, the board boots it directly while that CD
+stays in the drive. Hold **P1 Start** during boot to get the menu and choose another
+game. The original CDs keep working as before, also with SIMMs flashed from a
+multi-game CD.
 
 Choose a region where the game was released: in MAME, Red Earth in "USA" stays on
 the ranking screen during the demo (Japan = "Warzard", Asia and Europe are fine).
@@ -111,6 +147,19 @@ redirected to it (literals 0x1FEC0-0x1FEFF next to code, found at build time). F
 New Generation, 2nd Impact and Red Earth the original "No CD" version is a region
 ("Asia without CD", `nocd=`).
 
+**Multi-game CDs.** The BIOS builds its table of CD files (state 3, 0x2B0E) from a
+list of names in ROM (0x16604); these names are now read from a copy in RAM, where
+the game's folder and file suffix are added (`S2\103S2`, `NG\92N`...). The CD ID is
+compared with the multi-game CDs of the table (the UniCD has the ID of 3rd Strike
+CAP-33S-1, so a probe file `NG\10NG` tells them apart); the game menu then chooses
+the game, and the BIOS reloads that game's header and rebuilds its file table. The
+SIMMs get the game's own ID, so the next boot finds the game again.
+
+**Screen language.** The original BIOS shows its screens in Japanese when the game in
+the SIMMs is set to the Japan region; the region menu, made for the English texts,
+then overlapped them. The rewrite and error screens are now always in English (the
+start-up warning screen still follows the game's region).
+
 **Forced rewrite.** The original BIOS offers the rewrite only when the CD ID differs
 from the SIMM ID. A 4-byte mark of the version that flashed (`CPS3` dead cart,
 `SH2 ` standard SH-2) follows the header copy; when it is missing or belongs to the
@@ -130,6 +179,7 @@ Details: [tools/hook.py](tools/hook.py) (commented SH-2 code) and
 | `tools/sh2asm.py` | minimal SH-2 assembler |
 | `tools/cps3crypt.py` | CPS3 mask (port of the MAME code) |
 | `tools/cdimage.py` | reads a CD image; extracts the program in clear |
+| `tools/cdimage_multi.py` | makes your multi-game CD from your original CD images |
 | `tools/test_hook.py` | checks the SH-2 code on a small emulator |
 | `tools/maptools/` | to remake the maps (static analysis + MAME coverage) |
 
@@ -156,6 +206,7 @@ python3 tools/maptools/fix_map.py jojo.npz log_jojo jojo_fixed.npz
   CHD renamed `unicd-cps3_for_standard_sh2_v4.chd`.
 
 With an empty nvram folder the BIOS asks for the rewrite, flashes, then starts the game.
+A multi-game CD is used the same way (as a CHD renamed like above).
 
 ## Status
 
@@ -163,6 +214,10 @@ With an empty nvram folder the BIOS asks for the rewrite, flashes, then starts t
   No CD, SIMM check and forced rewrite tested.
 * Real hardware: tested on a cart fitted with a standard SH-2 (boot, region and
   No CD menus, JoJo's Venture from a burnt CD).
+* Multi-game CDs: your own multi-game CD and the UniCD tested in MAME (3rd Strike,
+  JoJo, JoJo BA, Red Earth) and on real hardware with both versions of the BIOS.
+* The version without multi-game CD support is kept in the branch
+  [`without-multi-cd`](../../tree/without-multi-cd).
 
 ## Known limits
 
